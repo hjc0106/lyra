@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import os
 import sys
 import tempfile
@@ -711,6 +712,13 @@ def main() -> None:
                 fps=np.asarray([eff_fps], dtype=np.float32),
                 input_video_path=np.asarray([str(input_video)]),
             )
+
+            # VIPE + full-frame tensor can occupy most of an 80GB GPU before DA3-GS runs.
+            del vipe, vipe_out, frames_thwc, frames_np, c2w, w2c, intrinsics_vipe
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            gc.collect()
+            print("[vipe_da3_gs] Released VIPE / frame buffers before DA3 GS pass.")
 
         if args.da3_process_res is not None:
             da3_process_res = int(args.da3_process_res)

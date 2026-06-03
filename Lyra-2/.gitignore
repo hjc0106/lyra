@@ -31,6 +31,7 @@ MANIFEST
 
 # Virtual environments
 .env
+scripts/caption_openai.env
 .venv
 env/
 venv/
