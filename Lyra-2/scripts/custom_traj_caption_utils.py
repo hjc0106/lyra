@@ -72,11 +72,14 @@ def _openai_model_name() -> str:
 
 
 def _openai_base_url() -> str | None:
-    """Normalize proxy base URL; many gateways expect a /v1 suffix."""
+    """Normalize proxy base URL; OpenAI SDK appends /chat/completions itself."""
     url = os.environ.get("OPENAI_BASE_URL", "").strip()
     if not url:
         return None
     url = url.rstrip("/")
+    # Docs often show full path .../v1/chat/completions; SDK needs base .../v1 only.
+    if url.endswith("/chat/completions"):
+        url = url[: -len("/chat/completions")]
     if not url.endswith("/v1"):
         url = f"{url}/v1"
     return url
@@ -242,13 +245,165 @@ Describe what is visible in THIS frame as ONE English paragraph for a camera-con
 Include: main subjects, environment, lighting, atmosphere, and how the viewpoint relates to camera motion along a predefined path.
 Write in cinematic documentary style. Output only the paragraph, no bullet points."""
 
-_IMAGE_CHUNK_VISION_PROMPT = """This is the opening view of a scene (Lyra chunk {chunk_i}/{chunk_n}, output timeline frame {lyra_frame}).
+def panorama_rotation_view_hint(rotation_deg: float, direction: str = "right") -> str:
+    """Sector guidance for in-place 360° pano (camera yaws right from the opening view)."""
+    d = float(rotation_deg) % 360.0
+    if d <= 30.0 or d >= 330.0:
+        return (
+            "VIEW SECTOR (~0°): Opening heading. The service counter and bar face the camera; "
+            "espresso equipment and chalkboard menus may be prominent. Seating is secondary."
+        )
+    if d < 75.0:
+        return (
+            "VIEW SECTOR (~60°): Counter moves off-center toward the left edge; it must NOT dominate. "
+            "Foreground: lounge seating, wooden tables, wicker chairs, and plants. "
+            "Do NOT describe the cashier or register as the main subject."
+        )
+    if d < 135.0:
+        return (
+            "VIEW SECTOR (~120°): Seating zone and side tables fill the frame; pendant lights and plants "
+            "are key. The counter should be absent or only a thin sliver at the far edge."
+        )
+    if d < 195.0:
+        return (
+            "VIEW SECTOR (~180°): Opposite side of the room — back walls, chalkboards, bottle shelves, "
+            "exposed ceiling ducts. The service counter is behind the camera and must NOT appear."
+        )
+    if d < 255.0:
+        return (
+            "VIEW SECTOR (~240°): Lateral seating rows, concrete floor texture, foliage, and warm fixtures. "
+            "No counter, no cash register, no barista station in view."
+        )
+    if d < 315.0:
+        return (
+            "VIEW SECTOR (~300°): Transition sector returning toward the bar; counter may enter at the "
+            "right edge only, still not centered. Emphasize mid-room depth and lighting."
+        )
+    return (
+        "VIEW SECTOR (~360°): Completing the sweep; counter area begins to align with the opening view "
+        "but describe the rotation continuity, not a duplicate of chunk 0 wording."
+    )
 
-The camera rotates in place on a fixed tripod, sweeping {direction} by about {rotation_deg:.0f} degrees from the initial heading (full sweep {total_rotation_deg:.0f} degrees over the clip).
 
-Using the attached first-frame image as the starting viewpoint, describe what should be visible at THIS rotation angle as ONE English paragraph for a camera-controlled generative video model.
-Include: main subjects, environment, lighting, atmosphere, and how the viewpoint has changed due to the in-place rotation.
-Scene content stays consistent; only the camera yaw changes. Write in cinematic documentary style. Output only the paragraph, no bullet points."""
+_IMAGE_CHUNK_VISION_PROMPT = """This is a fixed indoor scene (Lyra chunk {chunk_i}/{chunk_n}, timeline frame {lyra_frame}).
+
+The camera rotates IN PLACE on a tripod, sweeping {direction} by about {rotation_deg:.0f}° from the opening heading (full {total_rotation_deg:.0f}° panoramic orbit).
+
+{view_hint}
+
+The attached image is ONLY the opening (0°) view — use it to infer layout, then describe what should be visible after this rotation.
+
+RULES for a 360° interior pano:
+- Do NOT repeat the same paragraph for every chunk.
+- Do NOT place the service counter / cash register / bar as the main subject unless the VIEW SECTOR says so.
+- Objects behind the camera are not visible; do not mention them.
+- Keep lighting, materials, and atmosphere consistent with the reference image.
+- Scene geometry is static; only camera yaw changes.
+
+Write ONE English paragraph in cinematic documentary style. Output only the paragraph."""
+
+
+def _panorama_chunk_body(rotation_deg: float, direction: str) -> str:
+    """Natural-language chunk body for in-place 360° (no internal markers)."""
+    d = float(rotation_deg) % 360.0
+    if d <= 30.0 or d >= 330.0:
+        return (
+            "From the opening heading, the long service counter and chalkboard menus face the camera, "
+            "with espresso equipment and glassware along the bar while lounge seating sits deeper in the room."
+        )
+    if d < 75.0:
+        return (
+            "The counter drifts to the left edge of frame as wicker lounge chairs, mustard cushions, "
+            "and wooden cafe tables move into the center; pendant lights and potted plants frame the seating zone."
+        )
+    if d < 135.0:
+        return (
+            "The view centers on the customer seating area: woven chairs, low tables, concrete flooring, "
+            "and leafy plants under warm pendants, with only a sliver of the bar visible at the far margin."
+        )
+    if d < 195.0:
+        return (
+            "Looking across the opposite side of the cafe, chalkboard walls, bottle shelves, exposed ducts, "
+            "and muted industrial finishes dominate; the service counter is no longer in view."
+        )
+    if d < 255.0:
+        return (
+            "Along the lateral wall, rows of tables and chairs, soft daylight, and hanging bulbs stretch "
+            "through the space without any cashier station or bar equipment in sight."
+        )
+    if d < 315.0:
+        return (
+            "Mid-room depth opens up as the camera approaches the bar side again; the counter appears "
+            "only at the right periphery while tables, plants, and ceiling fixtures fill the composition."
+        )
+    return (
+        "The composition continues the panoramic sweep with mid-room tables and pendant lights "
+        "leading the frame while the bar remains off-center."
+    )
+
+
+def build_chunk_captions_panorama_template(
+    base_caption: str,
+    num_frames: int,
+    *,
+    direction: str = "right",
+    total_rotation_deg: float = 360.0,
+    trajectory: str = "rotate_spot_noise",
+) -> dict[str, str]:
+    """
+    Template chunk captions for in-place 360° rotation without repeating the full base caption.
+    """
+    base = base_caption.strip()
+    if not base:
+        raise ValueError("Base caption is empty.")
+
+    trimmed = base
+    for cut in (
+        "The scene content remains consistent",
+        "while only the camera moves",
+        "predefined path",
+    ):
+        idx = trimmed.find(cut)
+        if idx > 80:
+            trimmed = trimmed[:idx].strip()
+
+    counter_words = (
+        "counter",
+        "cashier",
+        "cash register",
+        "barista",
+        "espresso",
+        "service bar",
+        "bar area",
+    )
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", trimmed) if s.strip()]
+    neutral = [s for s in sentences if not any(w in s.lower() for w in counter_words)]
+    if neutral:
+        atmosphere = " ".join(neutral[-2:]).rstrip(".")
+    elif sentences:
+        atmosphere = sentences[-1].rstrip(".")
+    else:
+        atmosphere = trimmed.rstrip(".")
+
+    keys = chunk_frame_keys(num_frames)
+    denom = max(num_frames - 1, 1)
+    out: dict[str, str] = {}
+    for i, k in enumerate(keys):
+        rot = total_rotation_deg * float(k) / float(denom)
+        if i == len(keys) - 1 and k > 0:
+            body = (
+                "Completing the full panoramic orbit, the view settles back toward the opening "
+                "heading with the bar area returning at the front while the room’s lighting and "
+                "layout stay unchanged."
+            )
+        else:
+            body = _panorama_chunk_body(rot, direction)
+        motion = motion_phrase_template(trajectory, direction, i)
+        out[str(k)] = (
+            f"{atmosphere}. {body} {motion} "
+            "All decor and patrons remain static; only the camera rotates in place."
+        ).strip()
+    return out
 
 
 def build_chunk_captions_per_chunk_vision(
@@ -350,6 +505,7 @@ def build_chunk_captions_per_chunk_image_vision(
 
     for i, k in enumerate(keys):
         rotation_deg = total_rotation_deg * float(k) / float(denom)
+        view_hint = panorama_rotation_view_hint(rotation_deg, direction)
         prompt = _IMAGE_CHUNK_VISION_PROMPT.format(
             chunk_i=i + 1,
             chunk_n=n_chunks,
@@ -357,6 +513,7 @@ def build_chunk_captions_per_chunk_image_vision(
             direction=direction,
             rotation_deg=rotation_deg,
             total_rotation_deg=total_rotation_deg,
+            view_hint=view_hint,
         )
         text, tag = vision_caption(first_frame_rgb, prompt, vision_provider, log_config=False)
         if text:
@@ -364,10 +521,16 @@ def build_chunk_captions_per_chunk_image_vision(
             provider_used = f"{tag}_per_chunk_image"
             print(f"[caption] chunk {k} (~{rotation_deg:.0f}deg): {tag} OK")
         else:
-            fallback = base_caption.strip() if base_caption else ""
-            motion = motion_phrase_template(trajectory, direction, i)
-            captions[str(k)] = f"{fallback} {motion}".strip()
-            print(f"[caption] chunk {k} (~{rotation_deg:.0f}deg): fallback template")
+            pano = build_chunk_captions_panorama_template(
+                base_caption,
+                num_frames,
+                direction=direction,
+                total_rotation_deg=total_rotation_deg,
+                trajectory=trajectory,
+            )
+            captions[str(k)] = pano[str(k)]
+            provider_used = "panorama_template"
+            print(f"[caption] chunk {k} (~{rotation_deg:.0f}deg): panorama template fallback")
 
         if i + 1 < n_chunks and delay_s > 0:
             time.sleep(delay_s)
@@ -461,10 +624,21 @@ def build_chunk_captions(
     *,
     trajectory: str = "from_video",
     direction: str = "right",
+    total_rotation_deg: float | None = None,
 ) -> dict[str, str]:
     base = base_caption.strip()
     if not base:
         raise ValueError("Base caption is empty.")
+
+    if trajectory in ("rotate_spot", "rotate_spot_noise"):
+        rot = 360.0 if total_rotation_deg is None else float(total_rotation_deg)
+        return build_chunk_captions_panorama_template(
+            base,
+            num_frames,
+            direction=direction,
+            total_rotation_deg=rot,
+            trajectory=trajectory,
+        )
 
     out: dict[str, str] = {}
     for i, k in enumerate(chunk_frame_keys(num_frames)):

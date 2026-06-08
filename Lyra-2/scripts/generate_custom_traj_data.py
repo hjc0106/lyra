@@ -347,6 +347,7 @@ def main() -> None:
             num_frames,
             trajectory=args.trajectory,
             direction=args.direction,
+            total_rotation_deg=_total_rotation_deg(args),
         )
 
     with open(captions_path, "w", encoding="utf-8") as f:
